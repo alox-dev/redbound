@@ -135,9 +135,9 @@ cmake --build build-3ds
 The result is `build-3ds/platforms/3ds/redbound_3ds.3dsx`. GCC prints a note about `make_pair` and
 the C++17 ABI in `SceneWorld.cpp`; it is informational.
 
-`setup-ka3d.sh` applies `third_party/ka3d-patches/*.patch`, but that folder is not in the
-repository yet, so a fresh clone cannot prepare KA3D. The 3DS build also needs `defined(__3DS__)`
-in the platform detection of `third_party/ka3d/include/lang/pp.h`.
+`setup-ka3d.sh` clones KA3D at a fixed commit and applies `third_party/ka3d-patches/*.patch`,
+which cover 64-bit GCC, the `__3DS__` platform detection and buffered file reads. It reapplies them
+whenever the patches change.
 
 ## Running
 
@@ -193,7 +193,6 @@ twice and costs about as much again.
 - No audio, HUD, menus, results screen or fade to black yet.
 - The water reflection is not clipped against the water plane.
 - The CPU cost above, which matters most in 3D.
-- The KA3D patches are missing from the repository (see Building).
 - Vertices are uploaded as floats (56 bytes each); packing them into shorts would save memory and
   bandwidth.
 - Texture upload keeps a full RGBA copy in memory while tiling; larger levels may need streaming.
