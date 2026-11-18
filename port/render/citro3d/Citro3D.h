@@ -154,10 +154,16 @@ private:
 	int m_technique, m_activeTechnique;
 	SortType m_sort;
 	lang::String m_name;
-	std::map<std::string, Value> m_values;
+	std::map<std::string, Value, std::less<>> m_values;
 	const redbound::PassRecipe* m_recipe;
+	bool m_samplersDirty;
+	const redbound::PassRecipe* m_samplerRecipe;
+	redbound::PassCombiner m_samplerCombiner;
+	std::string m_samplerBase, m_samplerLightmap;
 
-	Value& value(const std::string& n, Value::Kind k);
+	Value& value(const char* n, Value::Kind k);
+	const Value* find(const char* n, Value::Kind k) const;
+	bool has(const char* n) const { return m_values.find(n) != m_values.end(); }
 	redbound::PassCombiner resolveSamplers(const redbound::PassRecipe& r, std::string& base, std::string& lightmap) const;
 	void applyStates(const redbound::PassRecipe& r);
 	void applyCombiner(redbound::PassCombiner combiner);
@@ -201,6 +207,14 @@ private:
 	int m_vertexCount, m_indexCount;
 	bool m_dirty;
 	SortBuffer m_sortBuffer;
+	struct SortKey {
+		bool valid;
+		float camera[3];
+		float world[16];
+	};
+	SortKey m_sortKeys[SLOTS];
+	unsigned m_indexSlotFrame[SLOTS];
+	int freeIndexSlot(unsigned frame) const;
 
 	void upload();
 	void sortTriangles();
@@ -248,7 +262,9 @@ public:
 	OrientationType orientation() const { return ORIENTATION_0; }
 
 	void setTarget(C3D_RenderTarget* target, int width, int height);
-	int uniformLocation(const char* name) const;
+	enum Uniform { U_TOTAL_MTX, U_WORLD_MTX, U_LIGHT_POS, U_DIFFUSE_COLOR, U_AMBIENT_COLOR, U_FOG_RANGE, U_FOG_COLOR, U_TEX_SCALE,
+	               U_UV_SWAP, U_REFL_SCALE, U_TEX_OFFSET, U_COLOR_MIX, U_CAMERA_POS, U_SPEC_PARAMS, U_EYE_FIX, U_PROJECT_REFLECTION, U_COUNT };
+	int uniformLocation(Uniform u) const { return m_uniforms[u]; }
 	C3D_Tex* neutralTexture(const std::string& sampler);
 	C3D_Tex* fogRamp();
 	void report(const std::string& line) { m_report.push_back(line); }
@@ -283,6 +299,9 @@ public:
 	int passFilter;
 	bool waterRipples;
 	bool specularEnabled;
+	bool sortCache;
+	float sortTolerance;
+	int sortsDone, sortsReused;
 	float fogStrength;
 	float eyeOffset;
 	float eyeFocus;
@@ -307,7 +326,7 @@ private:
 	std::map<Citro3D_Texture*, C3D_RenderTarget*> m_textureTargets;
 	DVLB_s* m_shaderBinary;
 	shaderProgram_s m_program;
-	std::map<std::string, int> m_uniforms;
+	int m_uniforms[U_COUNT];
 	std::vector<std::string> m_report;
 
 	Citro3D_Effect* loadEffect(const std::string& file, int flags);

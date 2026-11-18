@@ -347,7 +347,7 @@ Citro3D_Context::Citro3D_Context(int width, int height) :
 	texturesLoaded(0), texturesFailed(0), effectsLoaded(0), effectsFallback(0), texturesCached(0), textureBytes(0), textureTicks(0), shaderTicks(0), primitiveTicks(0), passTicks(0), uploadTicks(0), sortTicks(0), drawTicks(0), passCount(0), primitiveCount(0),
 	mirrored(false), flipTextures(false), invertCulling(false), disableAlphaTest(false),
 	debugMode(0), lightmapMode(0), meshLimit(0), meshesDrawn(0), frameIndex(0), combinerUse{ 0, 0, 0, 0 }, swapUV(false), isolatedMaterial{ 0 },
-	passFilter(0), waterRipples(true), specularEnabled(true), fogStrength(0.5f), eyeOffset(0.f), eyeFocus(500.f), eyeShift(0.f),
+	passFilter(0), waterRipples(true), specularEnabled(true), sortCache(true), sortTolerance(4.f), sortsDone(0), sortsReused(0), fogStrength(0.5f), eyeOffset(0.f), eyeFocus(500.f), eyeShift(0.f),
 	m_width(width), m_height(height), m_platformId(5), m_maxTextureSize(512),
 	m_viewport(0, 0, width, height), m_proj(1.f), m_target(0), m_targetWidth(width), m_targetHeight(height),
 	m_screenTarget(0), m_screenWidth(width), m_screenHeight(height), m_fogRamp(0)
@@ -358,7 +358,8 @@ Citro3D_Context::Citro3D_Context(int width, int height) :
 	C3D_BindProgram(&m_program);
 
 	static const char* const UNIFORMS[] = { "totalMtx", "worldMtx", "lightPos", "diffuseColor", "ambientColor", "fogRange", "fogColor", "texScale", "uvSwap", "reflScale", "texOffset", "colorMix", "cameraPos", "specParams", "eyeFix", "projectReflection" };
-	for (const char* n : UNIFORMS) m_uniforms[n] = shaderInstanceGetUniformLocation(m_program.vertexShader, n);
+	static_assert(sizeof(UNIFORMS) / sizeof(UNIFORMS[0]) == U_COUNT, "one name per uniform");
+	for (int i = 0; i < U_COUNT; ++i) m_uniforms[i] = shaderInstanceGetUniformLocation(m_program.vertexShader, UNIFORMS[i]);
 
 	C3D_AttrInfo* attr = C3D_GetAttrInfo();
 	AttrInfo_Init(attr);
@@ -398,11 +399,6 @@ void Citro3D_Context::unregisterTexture(Citro3D_Texture* t) {
 	if (m_target == it->second) m_target = m_screenTarget;
 	if (!citro3dShuttingDown) C3D_RenderTargetDelete(it->second);
 	m_textureTargets.erase(it);
-}
-
-int Citro3D_Context::uniformLocation(const char* name) const {
-	const auto it = m_uniforms.find(name);
-	return it == m_uniforms.end() ? -1 : it->second;
 }
 
 C3D_Tex* Citro3D_Context::neutralTexture(const std::string& sampler) {
@@ -687,7 +683,8 @@ const char* Citro3D_Shader::paramName(ParamType p) {
 }
 
 Citro3D_Shader::Citro3D_Shader(Citro3D_Context* ctx, Citro3D_Effect* fx) :
-	m_ctx(ctx), m_fx(fx), m_technique(0), m_activeTechnique(0), m_sort(fx->sort), m_recipe(0)
+	m_ctx(ctx), m_fx(fx), m_technique(0), m_activeTechnique(0), m_sort(fx->sort), m_recipe(0),
+	m_samplersDirty(true), m_samplerRecipe(0), m_samplerCombiner(redbound::PassCombiner::VertexColor)
 {
 }
 
@@ -705,14 +702,31 @@ void Citro3D_Shader::setTechnique(const char* name) {
 	if (i >= 0) m_technique = i;
 }
 
-Citro3D_Shader::Value& Citro3D_Shader::value(const std::string& n, Value::Kind k) {
-	Value& v = m_values[n];
-	v.kind = k;
-	return v;
+Citro3D_Shader::Value& Citro3D_Shader::value(const char* n, Value::Kind k) {
+	auto it = m_values.find(n);
+	if (it == m_values.end()) {
+		it = m_values.emplace(n, Value()).first;
+		it->second.kind = k;
+		if (k == Value::TEX) m_samplersDirty = true;
+	} else if (it->second.kind != k) {
+		if (k == Value::TEX || it->second.kind == Value::TEX) m_samplersDirty = true;
+		it->second.kind = k;
+	}
+	return it->second;
+}
+
+const Citro3D_Shader::Value* Citro3D_Shader::find(const char* n, Value::Kind k) const {
+	const auto it = m_values.find(n);
+	return it != m_values.end() && it->second.kind == k ? &it->second : 0;
 }
 
 void Citro3D_Shader::setTexture(ParamType p, BaseTexture* t) { setTexture(paramName(p), t); }
-void Citro3D_Shader::setTexture(const char* name, BaseTexture* t) { value(name, Value::TEX).tex = t; }
+
+void Citro3D_Shader::setTexture(const char* name, BaseTexture* t) {
+	Value& v = value(name, Value::TEX);
+	if ((v.tex == 0) != (t == 0)) m_samplersDirty = true;
+	v.tex = t;
+}
 void Citro3D_Shader::setMatrix(ParamType p, const float4x4& m) { setMatrix(paramName(p), m); }
 
 void Citro3D_Shader::setMatrix(const char* name, const float4x4& m) {
@@ -737,23 +751,23 @@ void Citro3D_Shader::setFloat(const char* name, float f) {
 }
 
 BaseTexture* Citro3D_Shader::getTexture(const char* name) {
-	const auto it = m_values.find(name);
-	return it != m_values.end() && it->second.kind == Value::TEX ? (BaseTexture*)it->second.tex : 0;
+	const Value* v = find(name, Value::TEX);
+	return v ? (BaseTexture*)v->tex : 0;
 }
 
 float4x4 Citro3D_Shader::getMatrix(const char* name) {
-	const auto it = m_values.find(name);
+	const Value* v = find(name, Value::MAT);
 	float4x4 m(1.f);
-	if (it != m_values.end() && it->second.kind == Value::MAT)
+	if (v)
 		for (int r = 0; r < 4; ++r)
-			for (int c = 0; c < 4; ++c) m(r, c) = it->second.v[r * 4 + c];
+			for (int c = 0; c < 4; ++c) m(r, c) = v->v[r * 4 + c];
 	return m;
 }
 
 float4 Citro3D_Shader::getVector(const char* name) {
-	const auto it = m_values.find(name);
-	if (it == m_values.end() || it->second.kind != Value::VEC) return float4(0, 0, 0, 0);
-	return float4(it->second.v[0], it->second.v[1], it->second.v[2], it->second.v[3]);
+	const Value* v = find(name, Value::VEC);
+	if (!v) return float4(0, 0, 0, 0);
+	return float4(v->v[0], v->v[1], v->v[2], v->v[3]);
 }
 
 float Citro3D_Shader::getFloat(const char* name) { return getVector(name).x; }
@@ -895,11 +909,11 @@ bool Citro3D_Shader::specularActive() const {
 }
 
 float4 Citro3D_Shader::specularColor() {
-	float4 color = m_values.count("SPECULARC") ? getVector("SPECULARC") : float4(1.f, 1.f, 1.f, 1.f);
-	float shininess = m_values.count("SHININESS") ? getFloat("SHININESS") : 0.3f;
+	float4 color = has("SPECULARC") ? getVector("SPECULARC") : float4(1.f, 1.f, 1.f, 1.f);
+	float shininess = has("SHININESS") ? getFloat("SHININESS") : 0.3f;
 	if (m_fx->shininessMap) {
-		const auto t = m_values.find("SHININESSMAP");
-		Citro3D_Texture* map = t != m_values.end() && t->second.kind == Value::TEX ? dynamic_cast<Citro3D_Texture*>((BaseTexture*)t->second.tex) : 0;
+		const Value* t = find("SHININESSMAP", Value::TEX);
+		Citro3D_Texture* map = t ? dynamic_cast<Citro3D_Texture*>((BaseTexture*)t->tex) : 0;
 		shininess = map ? map->meanRed() : 1.f;
 	}
 	return float4(color.x * shininess, color.y * shininess, color.z * shininess, 1.f);
@@ -921,7 +935,7 @@ static void setRows(C3D_Mtx& out, const float* rowMajor) {
 
 void Citro3D_Shader::applyWaterStages(C3D_TexEnv* first, C3D_TexEnv* second) {
 	float4 diffuse = getVector("DIFFUSEC");
-	if (m_values.find("DIFFUSEC") == m_values.end()) diffuse = float4(0.f, 0.f, 0.f, 1.f);
+	if (!has("DIFFUSEC")) diffuse = float4(0.f, 0.f, 0.f, 1.f);
 	const u32 color = (u32)unitByte(diffuse.x) | ((u32)unitByte(diffuse.y) << 8) | ((u32)unitByte(diffuse.z) << 16) | ((u32)unitByte(diffuse.w) << 24);
 	C3D_TexEnvSrc(first, C3D_RGB, GPU_TEXTURE0, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
 	C3D_TexEnvFunc(first, C3D_RGB, GPU_MODULATE);
@@ -980,102 +994,99 @@ void Citro3D_Shader::applyLightmapStages(C3D_TexEnv* first, C3D_TexEnv* second) 
 
 void Citro3D_Shader::applyUniforms(const redbound::PassRecipe& r, redbound::PassCombiner combiner, const std::string& base, const std::string& lightmap) {
 	C3D_Mtx m;
-	const Value* total = 0;
-	const Value* world = 0;
-	const auto t = m_values.find("TOTALTM");
-	if (t != m_values.end() && t->second.kind == Value::MAT) total = &t->second;
-	const auto w = m_values.find("WORLDTM");
-	if (w != m_values.end() && w->second.kind == Value::MAT) world = &w->second;
+	const Value* total = find("TOTALTM", Value::MAT);
+	const Value* world = find("WORLDTM", Value::MAT);
 
 	setRows(m, total && m_fx->transform ? total->v : 0);
-	if (m_ctx->uniformLocation("totalMtx") >= 0) C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, m_ctx->uniformLocation("totalMtx"), &m);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_TOTAL_MTX) >= 0) C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_TOTAL_MTX), &m);
 
 	setRows(m, world ? world->v : 0);
-	if (m_ctx->uniformLocation("worldMtx") >= 0) C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, m_ctx->uniformLocation("worldMtx"), &m);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_WORLD_MTX) >= 0) C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_WORLD_MTX), &m);
 
 	const float4 light = getVector("LIGHTP0");
-	if (m_ctx->uniformLocation("lightPos") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("lightPos"), light.x, light.y, light.z, 1.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_LIGHT_POS) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_LIGHT_POS), light.x, light.y, light.z, 1.f);
 
 	const bool lit = m_fx->lit && m_ctx->debugMode != 2;
 	float4 ambient(1.f, 1.f, 1.f, 1.f), lightColor(0.f, 0.f, 0.f, 0.f);
 	if (lit) {
-		ambient = m_fx->ambient ? (m_values.count("AMBIENTC") ? getVector("AMBIENTC") : float4(0.35f, 0.35f, 0.35f, 1.f)) : float4(0.f, 0.f, 0.f, 1.f);
-		if (m_fx->diffuse) lightColor = m_values.count("LIGHTC0") ? getVector("LIGHTC0") : float4(1.f, 1.f, 1.f, 1.f);
+		ambient = m_fx->ambient ? (has("AMBIENTC") ? getVector("AMBIENTC") : float4(0.35f, 0.35f, 0.35f, 1.f)) : float4(0.f, 0.f, 0.f, 1.f);
+		if (m_fx->diffuse) lightColor = has("LIGHTC0") ? getVector("LIGHTC0") : float4(1.f, 1.f, 1.f, 1.f);
 		else ambient = float4(ambient.x + 1.f, ambient.y + 1.f, ambient.z + 1.f, 1.f);
 		ambient.w = 1.f;
 	} else if (m_fx->multiplyDiffuse) {
-		ambient = m_values.count("DIFFUSEC") ? getVector("DIFFUSEC") : float4(1.f, 1.f, 1.f, 1.f);
+		ambient = has("DIFFUSEC") ? getVector("DIFFUSEC") : float4(1.f, 1.f, 1.f, 1.f);
 	}
-	if (m_ctx->uniformLocation("diffuseColor") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("diffuseColor"), lightColor.x, lightColor.y, lightColor.z, 0.f);
-	if (m_ctx->uniformLocation("ambientColor") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("ambientColor"), ambient.x, ambient.y, ambient.z, ambient.w);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_DIFFUSE_COLOR) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_DIFFUSE_COLOR), lightColor.x, lightColor.y, lightColor.z, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_AMBIENT_COLOR) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_AMBIENT_COLOR), ambient.x, ambient.y, ambient.z, ambient.w);
 	const bool specular = specularActive() && combiner == PassCombiner::Texture;
 	const float4 camera = getVector("CAMERAP");
-	if (m_ctx->uniformLocation("cameraPos") >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("cameraPos"), camera.x, camera.y, camera.z, 1.f);
-	const float glossiness = m_values.count("GLOSSINESS") ? getFloat("GLOSSINESS") : 16.f;
-	if (m_ctx->uniformLocation("specParams") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("specParams"), glossiness, specular ? 1.f : 0.f, specular ? 0.f : 1.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_CAMERA_POS) >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_CAMERA_POS), camera.x, camera.y, camera.z, 1.f);
+	const float glossiness = has("GLOSSINESS") ? getFloat("GLOSSINESS") : 16.f;
+	if (m_ctx->uniformLocation(Citro3D_Context::U_SPEC_PARAMS) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_SPEC_PARAMS), glossiness, specular ? 1.f : 0.f, specular ? 0.f : 1.f, 0.f);
 	const bool fog = fogActive();
-	if (m_ctx->uniformLocation("fogRange") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("fogRange"), fog ? m_ctx->fogRange.x : 0.f, fog ? m_ctx->fogRange.y : 0.f,
+	if (m_ctx->uniformLocation(Citro3D_Context::U_FOG_RANGE) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_FOG_RANGE), fog ? m_ctx->fogRange.x : 0.f, fog ? m_ctx->fogRange.y : 0.f,
 		              fog ? m_ctx->fogRange.z : 0.f, fog ? m_ctx->fogStrength : 0.f);
-	if (m_ctx->uniformLocation("eyeFix") >= 0 && combiner == PassCombiner::Water)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("eyeFix"), 2.f * m_ctx->eyeShift / m_ctx->eyeFocus, -2.f * m_ctx->eyeShift, 0.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_EYE_FIX) >= 0 && combiner == PassCombiner::Water)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_EYE_FIX), 2.f * m_ctx->eyeShift / m_ctx->eyeFocus, -2.f * m_ctx->eyeShift, 0.f, 0.f);
 	if (fog)
 		if (C3D_Tex* ramp = m_ctx->fogRamp()) C3D_TexBind(2, ramp);
-	if (m_ctx->uniformLocation("fogColor") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("fogColor"), m_ctx->fogColor.x, m_ctx->fogColor.y, m_ctx->fogColor.z, 1.f);
-	if (m_ctx->uniformLocation("texScale") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("texScale"), 1.f, 1.f, 1.f, 1.f);
-	if (m_ctx->uniformLocation("uvSwap") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("uvSwap"), m_ctx->swapUV ? 0.f : 1.f, m_ctx->swapUV ? 1.f : 0.f, 0.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_FOG_COLOR) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_FOG_COLOR), m_ctx->fogColor.x, m_ctx->fogColor.y, m_ctx->fogColor.z, 1.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_TEX_SCALE) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_TEX_SCALE), 1.f, 1.f, 1.f, 1.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_UV_SWAP) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_UV_SWAP), m_ctx->swapUV ? 0.f : 1.f, m_ctx->swapUV ? 1.f : 0.f, 0.f, 0.f);
 	const bool water = combiner == PassCombiner::Water;
-	if (m_ctx->uniformLocation("reflScale") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("reflScale"), 0.5f, 0.5f, 0.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_REFL_SCALE) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_REFL_SCALE), 0.5f, 0.5f, 0.f, 0.f);
 	const float4 offset = m_fx->moveUV ? getVector("TEX0_OFFSET") : float4(0.f, 0.f, 0.f, 0.f);
-	if (m_ctx->uniformLocation("texOffset") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("texOffset"), offset.x, offset.y, 0.f, 0.f);
-	if (m_ctx->uniformLocation("colorMix") >= 0)
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("colorMix"), m_fx->vertexColor ? 1.f : 0.f, m_fx->vertexColor ? 0.f : 1.f, 0.f, 0.f);
-	if (m_ctx->uniformLocation("projectReflection") >= 0)
-		C3D_BoolUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation("projectReflection"), water);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_TEX_OFFSET) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_TEX_OFFSET), offset.x, offset.y, 0.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_COLOR_MIX) >= 0)
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_COLOR_MIX), m_fx->vertexColor ? 1.f : 0.f, m_fx->vertexColor ? 0.f : 1.f, 0.f, 0.f);
+	if (m_ctx->uniformLocation(Citro3D_Context::U_PROJECT_REFLECTION) >= 0)
+		C3D_BoolUnifSet(GPU_VERTEX_SHADER, m_ctx->uniformLocation(Citro3D_Context::U_PROJECT_REFLECTION), water);
 
-	std::string units[2] = { base, lightmap };
+	static const std::string NONE;
+	const std::string* units[2] = { &base, &lightmap };
 	if (m_ctx->debugMode == 3 && !lightmap.empty()) {
-		units[0] = lightmap;
-		units[1].clear();
+		units[0] = &lightmap;
+		units[1] = &NONE;
 	}
 	(void)r;
 	for (int i = 0; i < 2; ++i) {
-		if (units[i].empty()) continue;
+		if (units[i]->empty()) continue;
 		Citro3D_Texture* tex = 0;
 		if (m_ctx->debugMode == 1) {
 			if (C3D_Tex* white = m_ctx->neutralTexture("WHITE")) C3D_TexBind(i, white);
 			continue;
 		}
-		if (water && i == 0 && units[i] == "REFLMAP") {
+		if (water && i == 0 && *units[i] == "REFLMAP") {
 			Citro3D_Texture* refl = dynamic_cast<Citro3D_Texture*>((Texture*)m_ctx->reflectionTexture);
 			C3D_Tex* handle = refl && !m_ctx->renderingToTexture() ? refl->projectiveHandle() : 0;
-			if (!handle) handle = m_ctx->neutralTexture(units[i]);
+			if (!handle) handle = m_ctx->neutralTexture(*units[i]);
 			if (handle) C3D_TexBind(i, handle);
 			Citro3D_Texture* ripples = dynamic_cast<Citro3D_Texture*>((Texture*)m_ctx->waterNormal);
 			if (m_ctx->waterRipples && ripples && ripples->handle()) C3D_TexBind(1, ripples->handle());
 			continue;
 		}
-		const auto v = m_values.find(units[i]);
-		if (v != m_values.end() && v->second.kind == Value::TEX && v->second.tex)
-			tex = dynamic_cast<Citro3D_Texture*>((BaseTexture*)v->second.tex);
-		if (!tex && units[i] == "REFLMAP" && m_ctx->reflectionTexture)
+		const Value* v = find(units[i]->c_str(), Value::TEX);
+		if (v && v->tex)
+			tex = dynamic_cast<Citro3D_Texture*>((BaseTexture*)v->tex);
+		if (!tex && *units[i] == "REFLMAP" && m_ctx->reflectionTexture)
 			tex = dynamic_cast<Citro3D_Texture*>((Texture*)m_ctx->reflectionTexture);
 		if (!tex) {
-			const std::string key = m_fx->name + "|" + units[i];
-			if (units[i] != "REFLMAP" && units[i] != "REFRACMAP" && m_ctx->warnedSamplers.insert(key).second)
-				printf("[citro3d] sampler '%s' has no texture in '%s'\n", units[i].c_str(), baseName(m_fx->name).c_str());
+			const std::string key = m_fx->name + "|" + *units[i];
+			if (*units[i] != "REFLMAP" && *units[i] != "REFRACMAP" && m_ctx->warnedSamplers.insert(key).second)
+				printf("[citro3d] sampler '%s' has no texture in '%s'\n", units[i]->c_str(), baseName(m_fx->name).c_str());
 		}
 		C3D_Tex* handle = tex ? tex->handle() : 0;
-		if (!handle) handle = m_ctx->neutralTexture(units[i]);
+		if (!handle) handle = m_ctx->neutralTexture(*units[i]);
 		if (handle) C3D_TexBind(i, handle);
 	}
 }
@@ -1085,8 +1096,14 @@ void Citro3D_Shader::beginPass(int pass) {
 	++m_ctx->passCount;
 	const redbound::PassRecipe& r = m_fx->techniques[m_activeTechnique][pass];
 	m_recipe = &r;
-	std::string base, lightmap;
-	redbound::PassCombiner combiner = resolveSamplers(r, base, lightmap);
+	if (m_samplersDirty || m_samplerRecipe != &r) {
+		m_samplerCombiner = resolveSamplers(r, m_samplerBase, m_samplerLightmap);
+		m_samplerRecipe = &r;
+		m_samplersDirty = false;
+	}
+	const std::string& base = m_samplerBase;
+	const std::string& lightmap = m_samplerLightmap;
+	redbound::PassCombiner combiner = m_samplerCombiner;
 	if (m_ctx->debugMode == 3 && !lightmap.empty()) combiner = PassCombiner::Texture;
 	++m_ctx->combinerUse[(int)combiner];
 	applyStates(r);
@@ -1102,6 +1119,8 @@ Citro3D_Primitive::Citro3D_Primitive(Citro3D_Context* ctx, PrimType type, const 
 	m_ctx(ctx), m_type(type), m_vertices(0), m_indices(0), m_vertexSlots{ 0, 0, 0 }, m_indexSlots{ 0, 0, 0 }, m_vertexSlot(0), m_indexSlot(0),
 	m_vertexFrame(~0u), m_indexFrame(~0u), m_vertexCount(0), m_indexCount(0), m_dirty(true)
 {
+	memset(m_sortKeys, 0, sizeof(m_sortKeys));
+	for (int i = 0; i < SLOTS; ++i) m_indexSlotFrame[i] = ~0u;
 	setFormat(vf, vertices, indices);
 }
 
@@ -1140,20 +1159,34 @@ bool Citro3D_Primitive::nextVertexBuffer(int count) {
 	return m_vertices != 0;
 }
 
+int Citro3D_Primitive::freeIndexSlot(unsigned frame) const {
+	if (m_indexSlotFrame[m_indexSlot] != frame) return m_indexSlot;
+	for (int i = 1; i < SLOTS; ++i) {
+		const int slot = (m_indexSlot + i) % SLOTS;
+		if (m_indexSlotFrame[slot] != frame) return slot;
+	}
+	return -1;
+}
+
 bool Citro3D_Primitive::nextIndexBuffer(int count) {
+	for (int i = 0; i < SLOTS; ++i) m_sortKeys[i].valid = false;
+	const unsigned frame = m_ctx->frameIndex;
 	if (count != m_indexCount) {
 		for (int i = 0; i < SLOTS; ++i) {
 			linearFree(m_indexSlots[i]);
 			m_indexSlots[i] = 0;
+			m_indexSlotFrame[i] = ~0u;
 		}
 		m_indexSlot = 0;
 		m_indexCount = count;
-	} else if (m_indexFrame == m_ctx->frameIndex) {
-		m_indexSlot = (m_indexSlot + 1) % SLOTS;
+	} else {
+		const int slot = freeIndexSlot(frame);
+		m_indexSlot = slot >= 0 ? slot : (m_indexSlot + 1) % SLOTS;
 	}
 	if (!m_indexSlots[m_indexSlot]) m_indexSlots[m_indexSlot] = (uint16_t*)linearAlloc(sizeof(uint16_t) * (size_t)count);
 	m_indices = m_indexSlots[m_indexSlot];
-	m_indexFrame = m_ctx->frameIndex;
+	m_indexFrame = frame;
+	m_indexSlotFrame[m_indexSlot] = frame;
 	if (!m_indices) m_indexCount = 0;
 	return m_indices != 0;
 }
@@ -1238,17 +1271,61 @@ void Citro3D_Primitive::sortTriangles() {
 	if (s != Shader::SORT_BACKTOFRONT && s != Shader::SORT_FRONTTOBACK) return;
 	const float4 cam = fx->getVector("CAMERAP");
 	const float4x4 world = fx->getMatrix("WORLDTM");
+	float worldRows[16];
+	for (int r = 0; r < 4; ++r)
+		for (int c = 0; c < 4; ++c) worldRows[r * 4 + c] = world(r, c);
+	const unsigned frame = m_ctx->frameIndex;
+
+	// The order of the triangles only changes when the camera moves noticeably, so a sorted index
+	// buffer is kept per slot and reused while the camera stays close to where it was sorted. The
+	// reflection pass and the main pass see different cameras and keep a slot each.
+	if (m_ctx->sortCache) {
+		const float tolerance2 = m_ctx->sortTolerance * m_ctx->sortTolerance;
+		for (int i = 0; i < SLOTS; ++i) {
+			SortKey& k = m_sortKeys[i];
+			if (!k.valid || !m_indexSlots[i] || memcmp(k.world, worldRows, sizeof(worldRows)) != 0) continue;
+			const float dx = k.camera[0] - cam.x, dy = k.camera[1] - cam.y, dz = k.camera[2] - cam.z;
+			if (dx * dx + dy * dy + dz * dz > tolerance2) continue;
+			m_indexSlotFrame[i] = frame;
+			m_indexSlot = i;
+			m_indices = m_indexSlots[i];
+			++m_ctx->sortsReused;
+			return;
+		}
+	}
+
+	// A slot the GPU may still read in this frame cannot be overwritten. Prefer an empty one, then
+	// the one used longest ago.
+	int slot = -1;
+	for (int i = 0; i < SLOTS; ++i) {
+		if (m_indexSlotFrame[i] == frame) continue;
+		if (slot < 0 || !m_sortKeys[i].valid ||
+		    (m_sortKeys[slot].valid && m_indexSlotFrame[i] + 1 < m_indexSlotFrame[slot] + 1)) slot = i;
+		if (!m_sortKeys[i].valid) break;
+	}
+	if (slot < 0) return;
+	if (!m_indexSlots[slot]) m_indexSlots[slot] = (uint16_t*)linearAlloc(sizeof(uint16_t) * (size_t)m_indexCount);
+	if (!m_indexSlots[slot]) return;
+
 	lock(LOCK_READWRITE);
 	if (s == Shader::SORT_BACKTOFRONT) sortBackToFront(float3(cam.x, cam.y, cam.z), world, 0, 0, m_sortBuffer);
 	else sortFrontToBack(float3(cam.x, cam.y, cam.z), world, 0, 0, m_sortBuffer);
 	uint16_t* idx = 0;
 	int isize = 0;
 	getIndexDataPtr(&idx, &isize);
-	if (nextIndexBuffer(m_indexCount)) {
-		memcpy(m_indices, idx, sizeof(uint16_t) * (size_t)m_indexCount);
-		GSPGPU_FlushDataCache(m_indices, sizeof(uint16_t) * (size_t)m_indexCount);
-	}
+	m_indexSlot = slot;
+	m_indices = m_indexSlots[slot];
+	m_indexFrame = frame;
+	m_indexSlotFrame[slot] = frame;
+	memcpy(m_indices, idx, sizeof(uint16_t) * (size_t)m_indexCount);
+	GSPGPU_FlushDataCache(m_indices, sizeof(uint16_t) * (size_t)m_indexCount);
 	DIPrimitive::unlock();
+
+	SortKey& k = m_sortKeys[slot];
+	k.valid = true;
+	k.camera[0] = cam.x; k.camera[1] = cam.y; k.camera[2] = cam.z;
+	memcpy(k.world, worldRows, sizeof(worldRows));
+	++m_ctx->sortsDone;
 }
 
 void Citro3D_Primitive::render() {

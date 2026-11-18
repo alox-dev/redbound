@@ -75,7 +75,7 @@ static LevelInput readInput(const LevelCore& core, float dt, u32 held) {
 	return input;
 }
 
-enum MenuItem { MENU_CAMERA, MENU_LEVEL_CAMERA, MENU_SPAWN_FX, MENU_DISPLAY, MENU_VIEW, MENU_FOG, MENU_REFLECTION, MENU_WATER, MENU_SPECULAR, MENU_MESHES, MENU_COUNT };
+enum MenuItem { MENU_CAMERA, MENU_LEVEL_CAMERA, MENU_SPAWN_FX, MENU_DISPLAY, MENU_VIEW, MENU_FOG, MENU_REFLECTION, MENU_WATER, MENU_SPECULAR, MENU_SORT, MENU_MESHES, MENU_COUNT };
 
 enum DisplayMode { DISPLAY_NORMAL, DISPLAY_WIDE, DISPLAY_STEREO, DISPLAY_STEREO_SWAPPED, DISPLAY_COUNT };
 
@@ -440,6 +440,7 @@ int main() {
 			case MENU_REFLECTION: reflectionEnabled = !reflectionEnabled; break;
 			case MENU_WATER: ctx->waterRipples = !ctx->waterRipples; break;
 			case MENU_SPECULAR: ctx->specularEnabled = !ctx->specularEnabled; break;
+			case MENU_SORT: ctx->sortCache = !ctx->sortCache; break;
 			case MENU_MESHES: meshLimit = std::max(0, meshLimit + change * amount); break;
 			}
 		}
@@ -499,7 +500,7 @@ int main() {
 			line(8, "draws vtx %d tex %d lm %d water %d", ctx->combinerUse[0], ctx->combinerUse[1], ctx->combinerUse[2], ctx->combinerUse[3]);
 			line(9, "pos %.0f %.0f %.0f", pos.x, pos.y, pos.z);
 			line(10, "reflection: %s", reflectionState);
-			line(12, "---------- debug menu ----------");
+			line(11, "---------- debug menu ----------");
 			for (int i = 0; i < MENU_COUNT; ++i) {
 				char value[40] = "";
 				switch (i) {
@@ -529,13 +530,17 @@ int main() {
 				case MENU_REFLECTION: snprintf(value, sizeof(value), "%s", reflectionEnabled ? "on" : "off"); break;
 				case MENU_WATER: snprintf(value, sizeof(value), "%s (%d frames)", ctx->waterRipples ? "ripples" : "still", (int)waterFrames.size()); break;
 				case MENU_SPECULAR: snprintf(value, sizeof(value), "%s", ctx->specularEnabled ? "on" : "off"); break;
+				case MENU_SORT:
+					snprintf(value, sizeof(value), "%s (%d sorted, %d reused)", ctx->sortCache ? "cached" : "every frame",
+					         ctx->sortsDone / std::max(1, frames), ctx->sortsReused / std::max(1, frames));
+					break;
 				case MENU_MESHES:
 					if (meshLimit == 0) snprintf(value, sizeof(value), "all (%d)", ctx->meshesDrawn);
 					else snprintf(value, sizeof(value), "%d %s", meshLimit, ctx->isolatedMaterial);
 					break;
 				}
-				static const char* const LABELS[] = { "Camera", "Level cam", "Spawn fx", "Display", "View", "Fog", "Reflection", "Water", "Specular", "Meshes" };
-				line(13 + i, "%c %-11s %s", i == menu ? '>' : ' ', LABELS[i], value);
+				static const char* const LABELS[] = { "Camera", "Level cam", "Spawn fx", "Display", "View", "Fog", "Reflection", "Water", "Specular", "Sort", "Meshes" };
+				line(12 + i, "%c %-11s %s", i == menu ? '>' : ' ', LABELS[i], value);
 			}
 			line(23, "logic %.1f refl %.1f scene %.1f end %.1f", tickMs(profile.logic, frames), tickMs(profile.reflection, frames),
 			     tickMs(profile.scene, frames), tickMs(profile.submit, frames));
@@ -549,6 +554,7 @@ int main() {
 			profile = FrameProfile();
 			ctx->passTicks = ctx->uploadTicks = ctx->sortTicks = ctx->drawTicks = 0;
 			ctx->passCount = 0;
+			ctx->sortsDone = ctx->sortsReused = 0;
 			fpsAverage = 0.f;
 			frames = 0;
 		}
