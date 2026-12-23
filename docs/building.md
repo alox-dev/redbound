@@ -8,7 +8,7 @@ platform adds its own project or packaging under `platforms/`.
 | Dependency | How it is obtained |
 | --- | --- |
 | KA3D engine | `scripts/setup-ka3d.sh` clones https://github.com/pent0/ka3d into `third_party/ka3d` and applies `third_party/ka3d-patches/0001-linux-gcc-64bit.patch` |
-| SDL2 | System package on Linux; `scripts/setup-sdl2.sh` downloads SDL2 2.30.9 into `third_party/SDL2` for Android |
+| SDL2 | System package on Linux; `scripts/setup-sdl2.sh` downloads SDL2 2.30.9 into `third_party/SDL2` for Android and the release AppImage |
 | OpenGL ES 2, zlib | System libraries (Mesa on Linux, the NDK on Android) |
 | Dear ImGui, dr_libs, stb, PVRTC decompressor, SDL_GameControllerDB | Bundled in `third_party/` |
 
@@ -99,14 +99,22 @@ updated together, and `versionCode` increased for every Android release. Artifac
 ### Linux (AppImage)
 
 ```bash
-sudo apt install desktop-file-utils
-./scripts/package-linux.sh
+sudo apt install docker.io
+./scripts/package-linux-container.sh
 ```
 
-Builds in Release mode into `build-release/` and creates `dist/redbound-<version>-linux-x86_64.AppImage`, a single
-executable file that runs on most distributions. It bundles the game, SDL2, `assets/lang`, `gamecontrollerdb.txt`,
-the desktop entry and the icon (the local one when present); OpenGL ES 2 / EGL and zlib come from the system, as GPU
-drivers must. The script downloads appimagetool 1.9.0 into `dist/tools/` and verifies its SHA-256 before using it.
+Use this script for releases. It builds inside the Ubuntu 22.04 image described in `platforms/linux/container/Dockerfile`
+and creates `dist/redbound-<version>-linux-x86_64.AppImage`, a single executable file that runs on distributions with
+glibc 2.35 or newer. A program needs at least the glibc version of the system it was linked on, so an AppImage built
+directly on a recent distribution does not start on older ones. Build files go to `build-appimage/`; set
+`CONTAINER_ENGINE` to use another Docker compatible command.
+
+The AppImage bundles the game, SDL2 2.30.9 (compiled by the script), `assets/lang`, `gamecontrollerdb.txt`, the desktop
+entry and the icon (the local one when present); OpenGL ES 2 / EGL and zlib come from the system, as GPU drivers must.
+The script downloads appimagetool 1.9.0 into `dist/tools/` and verifies its SHA-256 before using it.
+
+`./scripts/package-linux.sh` does the packaging step alone, with the compiler and SDL2 of the current system
+(`build-release/`). It is useful for a local test, but the result only runs on systems as new as the one that built it.
 
 Layout inside the AppImage: `AppRun` sets `LD_LIBRARY_PATH` to `usr/lib` and starts `usr/bin/redbound`, which finds
 its assets next to itself (`usr/bin/assets/lang`, `usr/bin/gamecontrollerdb.txt`).
