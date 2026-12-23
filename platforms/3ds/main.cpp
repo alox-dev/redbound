@@ -18,6 +18,9 @@
 #include <math/float3.h>
 #include <3ds.h>
 #include <citro3d.h>
+#include <malloc.h>
+#include <sys/iosupport.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -134,6 +137,46 @@ struct KeyRepeat {
 	}
 };
 
+// When the probe is started with `3dslink -s`, stderr goes to the computer and everything printed
+// to the console is copied there too, except the positioned lines of the bottom screen.
+static const devoptab_t* consoleOut = 0;
+static devoptab_t teeOut;
+static bool hostLog = false;
+
+static ssize_t teeWrite(struct _reent* r, void* fd, const char* ptr, size_t len) {
+	if (len && ptr[0] != '\x1b') write(STDERR_FILENO, ptr, len);
+	return consoleOut->write_r(r, fd, ptr, len);
+}
+
+static bool startHostLog() {
+	if (__3dslink_host.s_addr == 0) return false;
+	const u32 size = 0x100000;
+	u32* buffer = (u32*)memalign(0x1000, size);
+	if (!buffer) return false;
+	if (R_FAILED(socInit(buffer, size))) {
+		free(buffer);
+		return false;
+	}
+	if (link3dsStdioForDebug() < 0) {
+		socExit();
+		return false;
+	}
+	consoleOut = devoptab_list[STD_OUT];
+	teeOut = *consoleOut;
+	teeOut.write_r = teeWrite;
+	devoptab_list[STD_OUT] = &teeOut;
+	return true;
+}
+
+static void stopHostLog() {
+	if (!hostLog) return;
+	devoptab_list[STD_OUT] = consoleOut;
+	fflush(stderr);
+	close(STDERR_FILENO);
+	socExit();
+	hostLog = false;
+}
+
 static void line(int row, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static void line(int row, const char* fmt, ...) {
 	char text[64];
@@ -242,6 +285,7 @@ int main() {
 	gfxInitDefault();
 	PrintConsole* console = consoleInit(GFX_BOTTOM, 0);
 	(void)console;
+	hostLog = startHostLog();
 
 	bool isNew3DS = false;
 	APT_CheckNew3DS(&isNew3DS);
@@ -249,6 +293,7 @@ int main() {
 
 	printf("Redbound 3DS probe\n");
 	printf("model: %s\n", isNew3DS ? "New 3DS" : "Old 3DS");
+	if (hostLog) printf("log: 3dslink host\n");
 
 	const std::string dataDir = userDataDir() + "/data";
 	if (!isDirectory(dataDir)) {
@@ -258,6 +303,7 @@ int main() {
 			if (hidKeysDown() & KEY_START) break;
 			gspWaitForVBlank();
 		}
+		stopHostLog();
 		gfxExit();
 		return 0;
 	}
@@ -572,6 +618,8 @@ int main() {
 	resources = 0;
 	top.release();
 	C3D_Fini();
+	printf("exit\n");
+	stopHostLog();
 	gfxExit();
 	return 0;
 }
