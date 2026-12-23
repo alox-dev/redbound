@@ -174,25 +174,74 @@ The debug menu on the bottom screen:
 | Reflection  | on, off                                                   |
 | Water       | ripples, still                                            |
 | Specular    | on, off                                                   |
+| Sort        | cached, every frame; shows sorts done and reused per frame |
 | Meshes      | all, or draw only the first N and show the last material  |
 
 Above the menu the bottom screen shows frames per second, CPU and GPU time, free memory, the camera
 position, and a CPU profile per phase: logic, reflection pass, main pass, and inside the renderer
 pass setup, vertex upload, triangle sorting and draw submission.
 
+## Debugging over WiFi
+
+Taking the SD card in and out for every build wears the slot. Leave the card in the console and
+send builds over the network instead. The computer and the 3DS must be on the same network, and the
+firewall must let 3dslink through (TCP 17491 to the console, and the console connects back to
+the computer on the same port).
+
+1. On the 3DS, open the Homebrew Launcher and press Y. It waits for a 3dslink connection and shows
+   its address.
+2. On the computer:
+
+   ```
+   ./scripts/3ds-run.sh              # finds the console by broadcast
+   ./scripts/3ds-run.sh 192.168.1.50 # if it is not found, use the address on the screen
+   ```
+
+The script builds `build-3ds`, uploads the `.3dsx` and starts it. The executable runs from memory and
+is not saved to the SD card, so the copy in `sdmc:/3ds/` keeps the last version copied by hand; the
+game data and the texture cache are still read from the card. Then 3dslink keeps listening: when
+the probe was started this way it sends stderr to the computer and copies there everything it
+prints on the bottom screen console, except the positioned lines of the debug menu and the profile
+(`startHostLog` in `platforms/3ds/main.cpp`). That includes the `[citro3d]` warnings and the loading
+messages. The output is also saved to `build-3ds/3dslink.log`, and the script returns when the probe
+exits with START. Started from the Homebrew Launcher menu the probe behaves as before.
+
+To read or replace files on the card, such as `probe-log.txt` or the `data` folder, run an FTP
+server on the console (ftpd, from Universal-Updater) and connect to the address it shows.
+
+### For agents
+
+- Run `./scripts/3ds-run.sh` in the background, because it blocks until the probe exits. Ask the person
+  to press Y in the Homebrew Launcher first, and ask them to report what they see on the console;
+  the log only has text, not frames or the debug menu.
+- Measured numbers (frames per second, the profile lines) are only on the bottom screen, so ask the
+  person for them.
+- Do not ask for the SD card to be removed unless a file has to be copied and ftpd is not available.
+
 ## Performance
 
 On a New 3DS XL the game runs between 20 and 30 frames per second and is limited by the CPU, not
-the GPU. In a slow area the main pass takes about 23 ms, of which about 10 ms is setting up 270
-passes (uniforms are looked up by name in a map) and about 9 ms is sorting transparent triangles
-again every frame. Frames snap to 20 or 30 because of the vertical sync. Stereo 3D draws the scene
-twice and costs about as much again.
+the GPU. Frames snap to 20 or 30 because of the vertical sync. Stereo 3D draws the scene twice and
+costs about as much again.
+
+Before the cache work, a slow area spent about 23 ms in the main pass: about 10 ms setting up 270
+passes and about 9 ms sorting transparent triangles again every frame. Now:
+
+- Transparent triangles are sorted again only when the camera has moved more than
+  `sortTolerance` (4 units) since the last sort. Each of the three index slots of a primitive
+  remembers the camera it was sorted for, so the reflection pass and the main pass keep their own
+  order and both eyes share one. A slot used by the GPU in the current frame is never overwritten.
+- Uniform locations are an array indexed by `Citro3D_Context::Uniform`, shader values are found
+  without building temporary strings, and samplers are resolved again only when the textures of a
+  shader change.
+
+In 3D this took level 1 from about 19-22 to 23-25 frames per second.
 
 ## Known gaps
 
 - No audio, HUD, menus, results screen or fade to black yet.
 - The water reflection is not clipped against the water plane.
-- The CPU cost above, which matters most in 3D.
+- The remaining CPU cost of pass setup and drawing, which matters most in 3D.
 - Vertices are uploaded as floats (56 bytes each); packing them into shorts would save memory and
   bandwidth.
 - Texture upload keeps a full RGBA copy in memory while tiling; larger levels may need streaming.
